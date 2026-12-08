@@ -1,13 +1,20 @@
 name: CI Pipeline
 
+# Runs on every push to main AND whenever a Pull Request targets main
 on:
   push:
     branches: [main]
   pull_request:
     branches: [main]
 
+env:
+  IMAGE_NAME: flaskapp
+
 jobs:
-  build:
+  # ---------------------------------------------------------------
+  # Job 1: unit tests (runs in parallel with the Docker build job)
+  # ---------------------------------------------------------------
+  test:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
@@ -24,7 +31,107 @@ jobs:
           pip install -r requirements.txt
 
       - name: Run tests
-        run: pytest
+        run: pytest -v
+
+  # ---------------------------------------------------------------
+  # Job 2: build the Docker image (in parallel with "test")
+  # The image is saved as an artifact so the push job can reuse it.
+  # ---------------------------------------------------------------
+  docker-build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
 
       - name: Build Docker image
-        run: docker build -t flaskapp:${{ github.sha }} .
+        run: docker build -t ${{ env.IMAGE_NAME }}:${{ github.sha }} .
+
+      - name: Save image to a tar file
+        run: docker save ${{ env.IMAGE_NAME }}:${{ github.sha }} -o image.tar
+
+      - name: Upload image artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: docker-image
+          path: image.tar
+          retention-days: 1
+
+  # ---------------------------------------------------------------
+  # Job 3: push the image to Docker Hub AND GitHub Container Registry
+  # - "needs" => only runs if BOTH test and docker-build succeeded
+  # - only on push to main (not on pull requests)
+  # ---------------------------------------------------------------
+  docker-push:
+    needs: [test, docker-build]
+    if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write   # required to push to ghcr.io with GITHUB_TOKEN
+    steps:
+      - name: Download image artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: docker-image
+
+      - name: Load image
+        run: docker load -i image.tar
+
+      # ---- Registry 1: Docker Hub ----
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+
+      - name: Push to Docker Hub
+        run: |
+          DH_IMAGE=${{ secrets.DOCKER_USERNAME }}/${{ env.IMAGE_NAME }}
+          docker tag ${{ env.IMAGE_NAME }}:${{ github.sha }} $DH_IMAGE:${{ github.sha }}
+          docker tag ${{ env.IMAGE_NAME }}:${{ github.sha }} $DH_IMAGE:latest
+          docker push $DH_IMAGE:${{ github.sha }}
+          docker push $DH_IMAGE:latest
+
+      # ---- Registry 2: GitHub Container Registry (private registry) ----
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push to GitHub Container Registry
+        run: |
+          # ghcr.io requires a lowercase image name
+          OWNER=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          GHCR_IMAGE=ghcr.io/$OWNER/${{ env.IMAGE_NAME }}
+          docker tag ${{ env.IMAGE_NAME }}:${{ github.sha }} $GHCR_IMAGE:${{ github.sha }}
+          docker tag ${{ env.IMAGE_NAME }}:${{ github.sha }} $GHCR_IMAGE:latest
+          docker push $GHCR_IMAGE:${{ github.sha }}
+          docker push $GHCR_IMAGE:latest
+
+  # ---------------------------------------------------------------
+  # Job 4: e-mail notification when the tests fail
+  # ("actions/send-mail" does not exist; dawidd6/action-send-mail is
+  #  the commonly used action for this)
+  # ---------------------------------------------------------------
+  notify-on-failure:
+    needs: test
+    if: failure()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Send failure e-mail
+        uses: dawidd6/action-send-mail@v3
+        with:
+          server_address: smtp.gmail.com
+          server_port: 465
+          secure: true
+          username: ${{ secrets.MAIL_USERNAME }}
+          password: ${{ secrets.MAIL_PASSWORD }}
+          subject: "❌ Tests failed in ${{ github.repository }}"
+          to: ${{ secrets.MAIL_TO }}
+          from: GitHub Actions <${{ secrets.MAIL_USERNAME }}>
+          body: |
+            The tests failed on ${{ github.ref_name }} (commit ${{ github.sha }}).
+            Triggered by: ${{ github.actor }}
+            Details: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
