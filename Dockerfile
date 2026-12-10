@@ -1,5 +1,8 @@
 FROM python:3.13-slim
 
+# Links the image published to ghcr.io to this GitHub repository
+LABEL org.opencontainers.image.source=https://github.com/CabernetOgygiaVillaBanquet/Lab3_DevOps
+
 WORKDIR /app
 
 # Install Flask dependencies (copied first so this layer is cached)
